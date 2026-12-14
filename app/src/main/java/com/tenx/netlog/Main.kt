@@ -94,6 +94,7 @@ class Conn(val src: ByteArray, val dst: ByteArray, val sport: Int, val dport: In
     @Volatile var me = 0L
     @Volatile var peer = 0L
     @Volatile var sock: Socket? = null
+    val wq = java.util.concurrent.LinkedBlockingQueue<ByteArray>()
 }
 
 class VpnLogService : VpnService() {
@@ -118,7 +119,7 @@ class VpnLogService : VpnService() {
 
     private fun begin() {
         val b = Builder().setSession("10X CHAPTAR").addAddress("10.8.0.2", 32)
-            .addRoute("0.0.0.0", 0).addDnsServer("8.8.8.8").setMtu(1400)
+            .addRoute("0.0.0.0", 0).setMtu(1400)
         var n = 0
         for (p in listOf("com.dts.freefireth", "com.dts.freefiremax"))
             try { b.addAllowedApplication(p); n++ } catch (e: Exception) {}
@@ -182,11 +183,13 @@ class VpnLogService : VpnService() {
     }
 
     private fun tcpPkt(c: Conn, seq: Long, ack: Long, fl: Int, d: ByteArray = ByteArray(0)): ByteArray {
-        val n = 40 + d.size; val p = ByteArray(n)
+        val hl = if ((fl and 2) != 0) 24 else 20
+        val n = 20 + hl + d.size; val p = ByteArray(n)
         ipHead(p, 6, c.dst, c.src)
         p16(p, 20, c.dport); p16(p, 22, c.sport); p32(p, 24, seq); p32(p, 28, ack)
-        p[32] = 0x50; p[33] = fl.toByte(); p16(p, 34, 65535)
-        System.arraycopy(d, 0, p, 40, d.size)
+        p[32] = ((hl / 4) shl 4).toByte(); p[33] = fl.toByte(); p16(p, 34, 65535)
+        if (hl == 24) { p[40] = 2; p[41] = 4; p16(p, 42, 1360) }
+        System.arraycopy(d, 0, p, 20 + hl, d.size)
         val s = sum(p, 12, 8, 0) + 6 + (n - 20)
         p16(p, 36, fold(sum(p, 20, n - 20, s)))
         return p
@@ -233,9 +236,19 @@ class VpnLogService : VpnService() {
                 NLog.add("TCP connect $dip:$dp")
                 thread {
                     try {
-                        val s = Socket(); protect(s)
+                        val s = Socket(); protect(s); s.tcpNoDelay = true
                         s.connect(InetSocketAddress(InetAddress.getByAddress(dst), dp), 6000)
                         cn.sock = s
+                        thread {
+                            try {
+                                val os = s.getOutputStream()
+                                while (true) {
+                                    val x = cn.wq.take()
+                                    if (x.isEmpty()) { s.shutdownOutput(); break }
+                                    os.write(x); os.flush()
+                                }
+                            } catch (e: Exception) {}
+                        }
                         w(tcpPkt(cn, cn.me, cn.peer, 0x12)); cn.me += 1
                         val ins = s.getInputStream(); val b = ByteArray(1300)
                         while (run) {
@@ -255,7 +268,7 @@ class VpnLogService : VpnService() {
                 val s = c.sock ?: return
                 if (len > 0) {
                     if (seq == c.peer) {
-                        try { s.getOutputStream().write(p, ihl + off, len) } catch (e: Exception) {}
+                        c.wq.add(p.copyOfRange(ihl + off, ihl + off + len))
                         c.peer += len
                         NLog.add("TCP -> $dip:$dp ${len}B ${hex(p.copyOfRange(ihl + off, p.size), 8)}")
                     }
@@ -264,7 +277,7 @@ class VpnLogService : VpnService() {
                 if ((fl and 1) != 0) {
                     c.peer = seq + len + 1
                     w(tcpPkt(c, c.me, c.peer, 0x10))
-                    try { s.shutdownOutput() } catch (e: Exception) {}
+                    c.wq.add(ByteArray(0))
                 }
             }
         }

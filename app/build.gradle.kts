@@ -9,8 +9,19 @@ android {
         applicationId = "com.tenx.netlog"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
+        versionCode = (project.findProperty("vc") as String?)?.toInt() ?: 1
         versionName = "1.0"
+    }
+    signingConfigs {
+        create("fixed") {
+            storeFile = rootProject.file("debug.keystore")
+            storePassword = "chaptar123"
+            keyAlias = "chaptar"
+            keyPassword = "chaptar123"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fixed") }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

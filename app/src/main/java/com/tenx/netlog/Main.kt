@@ -72,6 +72,7 @@ class MainActivity : Activity() {
         toggle = btn("") { toggleVpn() }
         btn("Clear logs") { NLog.q.clear(); NLog.clears++ }
         setContentView(l)
+        if (intent.getBooleanExtra("vpn", false)) toggleVpn()
     }
 
     private fun toggleVpn() {
@@ -109,8 +110,11 @@ class VpnLogService : VpnService() {
         return START_STICKY
     }
 
+    companion object { @Volatile var inst: VpnLogService? = null }
+    override fun onCreate() { super.onCreate(); inst = this }
+    fun halt() { stop() }
     override fun onRevoke() { stop() }
-    override fun onDestroy() { if (run) stop(); super.onDestroy() }
+    override fun onDestroy() { inst = null; if (run) stop(); super.onDestroy() }
 
     private fun begin() {
         val b = Builder().setSession("10X CHAPTAR").addAddress("10.8.0.2", 32)
@@ -279,45 +283,93 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val d = resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
+        val W = LinearLayout.LayoutParams.WRAP_CONTENT
+        val M = LinearLayout.LayoutParams.MATCH_PARENT
+        fun bg(c: Int, r: Int, oval: Boolean = false) = GradientDrawable().apply {
+            if (oval) shape = GradientDrawable.OVAL else cornerRadius = r * d
+            setColor(c)
+        }
+        fun chip(t: String, c: Int) = TextView(this).apply {
+            text = t; setTextColor(Color.WHITE); textSize = 13f; gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(6)); background = bg(c, 18)
+            layoutParams = LinearLayout.LayoutParams(W, W).apply { leftMargin = dp(6) }
+        }
+        val green = Color.parseColor("#1DB87A"); val red = Color.parseColor("#E53935"); val dark = Color.parseColor("#1B3A4B")
+
         val bubble = OrbitView(this).apply { layoutParams = LinearLayout.LayoutParams(dp(80), dp(80)) }
+        val dot = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { rightMargin = dp(8) } }
+        val title = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, W, 1f)
+        }
+        val toggle = chip("ON", green)
+        val mini = chip("\u2014", dark)
+        val close = chip("\u00D7", dark)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(8), dp(10))
+            addView(dot); addView(title); addView(toggle); addView(mini); addView(close)
+        }
         val txt = TextView(this).apply {
             setTextColor(Color.GREEN); textSize = 10f; typeface = Typeface.MONOSPACE
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        val scroll = ScrollView(this).apply { addView(txt) }
+        val scroll = ScrollView(this).apply { addView(txt); setBackgroundColor(Color.parseColor("#050A12")) }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE
-            setBackgroundColor(Color.argb(220, 0, 0, 0))
-            addView(scroll, LinearLayout.LayoutParams(dp(280), dp(220)))
+            background = bg(Color.parseColor("#0E1626"), 16)
+            addView(header); addView(scroll, LinearLayout.LayoutParams(M, dp(260)))
         }
-        root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(bubble); addView(panel) }
+        root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(bubble); addView(panel, LinearLayout.LayoutParams(M, W))
+        }
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            W, W, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = 20; y = 250 }
-        bubble.setOnTouchListener(object : View.OnTouchListener {
-            var x0 = 0; var y0 = 0; var tx = 0f; var ty = 0f; var moved = false
-            override fun onTouch(v: View, e: MotionEvent): Boolean {
-                when (e.action) {
-                    MotionEvent.ACTION_DOWN -> { x0 = lp.x; y0 = lp.y; tx = e.rawX; ty = e.rawY; moved = false }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (Math.abs(e.rawX - tx) > 10 || Math.abs(e.rawY - ty) > 10) moved = true
-                        lp.x = x0 + (e.rawX - tx).toInt(); lp.y = y0 + (e.rawY - ty).toInt()
-                        wm.updateViewLayout(root, lp)
+
+        fun setOpen(o: Boolean) {
+            panel.visibility = if (o) View.VISIBLE else View.GONE
+            bubble.visibility = if (o) View.GONE else View.VISIBLE
+            lp.width = if (o) dp(300) else W
+            wm.updateViewLayout(root, lp)
+        }
+        fun drag(v: View, onTap: (() -> Unit)?) {
+            v.setOnTouchListener(object : View.OnTouchListener {
+                var x0 = 0; var y0 = 0; var tx = 0f; var ty = 0f; var moved = false
+                override fun onTouch(v: View, e: MotionEvent): Boolean {
+                    when (e.action) {
+                        MotionEvent.ACTION_DOWN -> { x0 = lp.x; y0 = lp.y; tx = e.rawX; ty = e.rawY; moved = false }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (Math.abs(e.rawX - tx) > 10 || Math.abs(e.rawY - ty) > 10) moved = true
+                            lp.x = x0 + (e.rawX - tx).toInt(); lp.y = y0 + (e.rawY - ty).toInt()
+                            wm.updateViewLayout(root, lp)
+                        }
+                        MotionEvent.ACTION_UP -> if (!moved) onTap?.invoke()
                     }
-                    MotionEvent.ACTION_UP -> if (!moved) {
-                        val open = panel.visibility == View.GONE
-                        panel.visibility = if (open) View.VISIBLE else View.GONE
-                        lp.width = if (open) dp(280) else WindowManager.LayoutParams.WRAP_CONTENT
-                        wm.updateViewLayout(root, lp)
-                    }
+                    return true
                 }
-                return true
-            }
-        })
+            })
+        }
+        fun openApp() = startActivity(Intent(this, MainActivity::class.java).putExtra("vpn", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+
+        drag(bubble) { setOpen(true) }
+        drag(header, null)
+        mini.setOnClickListener { setOpen(false) }
+        close.setOnClickListener { stopSelf() }
+        toggle.setOnClickListener {
+            val svc = Intent(this, VpnLogService::class.java)
+            if (NLog.on) {
+                val v = VpnLogService.inst
+                if (v != null) v.halt() else try { startService(svc.setAction("STOP")) } catch (e: Exception) {}
+            } else if (VpnService.prepare(this) != null) openApp()
+            else try { startService(svc) } catch (e: Exception) { openApp() }
+        }
+
         val lines = ArrayDeque<String>()
         var seen = NLog.clears
+        var last: Boolean? = null
         wm.addView(root, lp)
         tick = object : Runnable {
             override fun run() {
@@ -325,6 +377,13 @@ class OverlayService : Service() {
                 if (seen != NLog.clears) { seen = NLog.clears; lines.clear(); changed = true }
                 while (true) { val l = NLog.q.poll() ?: break; lines.addLast(l); if (lines.size > 80) lines.removeFirst(); changed = true }
                 if (changed) { txt.text = lines.joinToString("\n"); scroll.post { scroll.fullScroll(View.FOCUS_DOWN) } }
+                if (last != NLog.on) {
+                    last = NLog.on
+                    toggle.text = if (NLog.on) "OFF" else "ON"
+                    toggle.background = bg(if (NLog.on) red else green, 18)
+                    dot.background = bg(if (NLog.on) green else Color.GRAY, 0, true)
+                    title.text = "10X CHAPTAR \u00B7 " + if (NLog.on) "Capturing" else "Ready"
+                }
                 h.postDelayed(this, 500)
             }
         }

@@ -33,6 +33,7 @@ import kotlin.concurrent.thread
 object NLog {
     val q = ConcurrentLinkedQueue<String>()
     @Volatile var on = false
+    @Volatile var clears = 0
     private val f = SimpleDateFormat("HH:mm:ss", Locale.US)
     @Synchronized fun add(s: String) {
         q.add("${f.format(Date())} $s")
@@ -41,28 +42,51 @@ object NLog {
 }
 
 class MainActivity : Activity() {
+    private val h = Handler(Looper.getMainLooper())
+    private lateinit var toggle: Button
+    private val tick = object : Runnable {
+        override fun run() {
+            toggle.text = if (NLog.on) "VPN: ON (tap to stop)" else "VPN: OFF (tap to start)"
+            h.postDelayed(this, 500)
+        }
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 100, 40, 40) }
         val sz = (160 * resources.displayMetrics.density).toInt()
         l.addView(ImageView(this).apply { setImageResource(R.drawable.avatar); layoutParams = LinearLayout.LayoutParams(sz, sz) })
-        fun btn(t: String, f: () -> Unit) {
-            l.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+        fun btn(t: String, f: () -> Unit): Button {
+            val x = Button(this).apply { text = t; setOnClickListener { f() } }
+            l.addView(x); return x
         }
         fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
-        btn("1. VPN permission") {
-            val i = VpnService.prepare(this)
-            if (i != null) startActivityForResult(i, 1) else toast("VPN already allowed")
-        }
-        btn("2. Overlay permission") {
+        btn("1. Overlay permission") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
-        btn("3. Start floating bubble") {
+        btn("2. Start floating bubble") {
             if (Settings.canDrawOverlays(this)) startService(Intent(this, OverlayService::class.java))
             else toast("Allow overlay first")
         }
+        btn("Stop floating bubble") { stopService(Intent(this, OverlayService::class.java)) }
+        toggle = btn("") { toggleVpn() }
+        btn("Clear logs") { NLog.q.clear(); NLog.clears++ }
         setContentView(l)
     }
+
+    private fun toggleVpn() {
+        val svc = Intent(this, VpnLogService::class.java)
+        if (NLog.on) { startService(svc.setAction("STOP")); return }
+        val i = VpnService.prepare(this)
+        if (i != null) startActivityForResult(i, 1) else startService(svc)
+    }
+
+    override fun onActivityResult(r: Int, res: Int, d: Intent?) {
+        if (r == 1 && res == RESULT_OK) startService(Intent(this, VpnLogService::class.java))
+    }
+
+    override fun onResume() { super.onResume(); h.post(tick) }
+    override fun onPause() { h.removeCallbacks(tick); super.onPause() }
 }
 
 class Conn(val src: ByteArray, val dst: ByteArray, val sport: Int, val dport: Int) {
@@ -256,16 +280,15 @@ class OverlayService : Service() {
         val d = resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
         val bubble = OrbitView(this).apply { layoutParams = LinearLayout.LayoutParams(dp(80), dp(80)) }
-        val btn = Button(this).apply { text = "OFF" }
-        val clear = Button(this).apply { text = "Clear" }
-        val txt = TextView(this).apply { setTextColor(Color.GREEN); textSize = 10f; typeface = Typeface.MONOSPACE }
+        val txt = TextView(this).apply {
+            setTextColor(Color.GREEN); textSize = 10f; typeface = Typeface.MONOSPACE
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+        }
         val scroll = ScrollView(this).apply { addView(txt) }
-        val row = LinearLayout(this).apply { addView(btn); addView(clear) }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE
             setBackgroundColor(Color.argb(220, 0, 0, 0))
-            addView(row)
-            addView(scroll, LinearLayout.LayoutParams(dp(280), dp(200)))
+            addView(scroll, LinearLayout.LayoutParams(dp(280), dp(220)))
         }
         root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(bubble); addView(panel) }
         val lp = WindowManager.LayoutParams(
@@ -283,27 +306,25 @@ class OverlayService : Service() {
                         lp.x = x0 + (e.rawX - tx).toInt(); lp.y = y0 + (e.rawY - ty).toInt()
                         wm.updateViewLayout(root, lp)
                     }
-                    MotionEvent.ACTION_UP -> if (!moved)
-                        panel.visibility = if (panel.visibility == View.GONE) View.VISIBLE else View.GONE
+                    MotionEvent.ACTION_UP -> if (!moved) {
+                        val open = panel.visibility == View.GONE
+                        panel.visibility = if (open) View.VISIBLE else View.GONE
+                        lp.width = if (open) dp(280) else WindowManager.LayoutParams.WRAP_CONTENT
+                        wm.updateViewLayout(root, lp)
+                    }
                 }
                 return true
             }
         })
-        btn.setOnClickListener {
-            val svc = Intent(this, VpnLogService::class.java)
-            if (NLog.on) startService(svc.setAction("STOP"))
-            else if (VpnService.prepare(this) == null) startService(svc)
-            else startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
         val lines = ArrayDeque<String>()
-        clear.setOnClickListener { lines.clear(); txt.text = "" }
+        var seen = NLog.clears
         wm.addView(root, lp)
         tick = object : Runnable {
             override fun run() {
                 var changed = false
+                if (seen != NLog.clears) { seen = NLog.clears; lines.clear(); changed = true }
                 while (true) { val l = NLog.q.poll() ?: break; lines.addLast(l); if (lines.size > 80) lines.removeFirst(); changed = true }
                 if (changed) { txt.text = lines.joinToString("\n"); scroll.post { scroll.fullScroll(View.FOCUS_DOWN) } }
-                btn.text = if (NLog.on) "ON" else "OFF"
                 h.postDelayed(this, 500)
             }
         }
